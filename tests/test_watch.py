@@ -36,6 +36,8 @@ class Routing(unittest.TestCase):
         self.down = self.patch("download", side_effect=lambda url, folder: self.file)
         self.patch("probe", return_value={"duration": 10.0, "video": True, "audio": True})
         self.length = self.patch("link_length", return_value=60.0)
+        self.choice = self.patch("files_choice", return_value=None)
+        self.flashes = self.patch("brief_changes", return_value="")
         self.key = self.patch("get_key", return_value=KEY)
         nap = mock.patch("watch.time.sleep")
         self.addCleanup(nap.stop)
@@ -58,7 +60,29 @@ class Routing(unittest.TestCase):
         self.assertIn("LOCAL", watch.analyze(options(str(self.file), fast=True)))
         self.assert_nothing_sent()
 
+    def test_files_follow_the_saved_choice(self):
+        self.choice.return_value = "local"
+        self.assertIn("you chose to keep", watch.analyze(options(str(self.file))))
+        self.assert_nothing_sent()
+        self.choice.return_value = "gemini"
+        self.flashes.return_value = "\nFLASH 0:17.2"
+        out = watch.analyze(options(str(self.file)))
+        self.assertIn("ROUTE: gemini-3.5-flash ", out)
+        self.assertIn("FLASH 0:17.2", out)
+
+    def test_local_flag_beats_the_saved_choice(self):
+        self.choice.return_value = "gemini"
+        self.assertIn("LOCAL", watch.analyze(options(str(self.file), local=True)))
+        self.assert_nothing_sent()
+
+    def test_short_files_skip_the_lighter_model(self):
+        self.choice.return_value = "gemini"
+        self.ask.side_effect = watch.GeminiError("quota", "429")
+        self.assertIn("LOCAL the free Gemini limit", watch.analyze(options(str(self.file))))
+        self.assertEqual([c[0][0] for c in self.ask.call_args_list], ["gemini-3.5-flash"])
+
     def test_share_links_stay_local(self):
+        self.choice.return_value = "gemini"  # the choice is about files, not other people's links
         for url in ("https://drive.google.com/file/d/1", "https://vimeo.com/123", "https://f.io/x",
                     "https://notyoutube.com/a", "https://youtube.com.evil.test/a",
                     "https://evil.test/?u=youtube.com"):

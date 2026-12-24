@@ -23,6 +23,7 @@ class PageTest(unittest.TestCase):
     def setUp(self):
         self.google = mock.patch.object(watch, "request", return_value=({}, b"{}")).start()
         self.store = mock.patch.object(watch, "save_key", return_value="the test store").start()
+        self.files = mock.patch.object(watch, "save_files_choice").start()
         self.addCleanup(mock.patch.stopall)
         self.server = setup_page.Page()
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -45,6 +46,22 @@ class PageTest(unittest.TestCase):
         self.store.assert_called_once_with(KEY)
         self.assertTrue(self.server.finished.wait(2))
         self.assertNotIn(KEY, text)
+
+    def test_choice_about_files_is_saved_only_with_a_good_key(self):
+        for ticked, saved in ((True, "gemini"), (False, "local")):
+            self.send(body=json.dumps({"key": KEY, "files": ticked}))
+            self.files.assert_called_with(saved)
+        self.files.reset_mock()
+        self.send(body=json.dumps({"key": "short", "files": True}))
+        self.assertEqual(self.send(body=json.dumps({"key": KEY, "files": "yes"}))[0].status, 400)
+        self.files.assert_not_called()
+
+    def test_box_shows_the_saved_choice(self):
+        for choice, ticked in (("gemini", True), ("local", False), (None, False)):
+            with mock.patch.object(watch, "files_choice", return_value=choice):
+                text = self.send("GET", body="")[1]
+            self.assertEqual('id="files" checked>' in text, ticked)
+            self.assertNotIn("FILES_TICKED", text)
 
     def test_rejected_key_is_not_saved(self):
         self.google.side_effect = watch.GeminiError("key", "API key not valid")

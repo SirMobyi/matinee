@@ -35,6 +35,7 @@ from pathlib import Path
 API = "https://generativelanguage.googleapis.com"
 KEYCHAIN_SERVICE = "gemini-api-key"
 KEY_FILE = Path.home() / ".config" / "matinee" / "key"
+FILES_CHOICE = Path.home() / ".config" / "matinee" / "files"  # "gemini" or "local"
 DEFAULT_MODELS = ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
 FAST_MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 LONG = 20 * 60  # Past this, use the quicker model first and look at fewer frames.
@@ -139,6 +140,20 @@ def classify(source: str) -> str:
     return "file"
 
 
+def files_choice() -> str | None:
+    """What this person chose for video files: "gemini", "local", or None if never asked."""
+    try:
+        value = FILES_CHOICE.read_text().strip()
+    except OSError:
+        return None
+    return value if value in ("gemini", "local") else None
+
+
+def save_files_choice(value: str) -> None:
+    FILES_CHOICE.parent.mkdir(parents=True, exist_ok=True)
+    FILES_CHOICE.write_text(value + "\n")
+
+
 def may_upload(kind: str, allow_upload: bool, local: bool) -> tuple[bool, str]:
     """The privacy rule, in one place. Returns (allowed, reason if not)."""
     if local:
@@ -146,7 +161,12 @@ def may_upload(kind: str, allow_upload: bool, local: bool) -> tuple[bool, str]:
     if kind in ("youtube", "public") or allow_upload:
         return True, ""
     if kind == "file":
-        return False, "it's a file on this computer, so it is treated as private"
+        choice = files_choice()
+        if choice == "gemini":
+            return True, ""
+        if choice == "local":
+            return False, "you chose to keep video files on this computer"
+        return False, "it's a file, and sending files to Gemini has not been turned on or off yet"
     return False, "this link isn't from a known public site, so it is treated as private"
 
 
@@ -346,13 +366,55 @@ def impossible_times(report: str, end: float | None) -> list[str]:
     return [t for t in dict.fromkeys(found) if parse_time(t) > end + 2]
 
 
+def shrink(path: Path, folder: Path) -> Path:
+    """A smaller 720p copy to send instead of a big file. Returns the original if that fails."""
+    if path.stat().st_size <= INLINE_LIMIT or not have("ffmpeg"):
+        return path
+    small = folder / "small.mp4"
+    # Commas inside min() are escaped for ffmpeg. The short side becomes 720 at most.
+    scale = ("scale=w=if(gt(iw\\,ih)\\,-2\\,min(720\\,iw)):h=if(gt(iw\\,ih)\\,min(720\\,ih)\\,-2),"
+             "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p")
+    fast_mac = [["-c:v", "h264_videotoolbox", "-b:v", "1500k"]] if sys.platform == "darwin" else []
+    for codec in [*fast_mac, ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "28"]]:
+        try:
+            r = run(["ffmpeg", "-v", "error", "-y", "-i", str(path), "-map", "0:v:0", "-map", "0:a:0?",
+                     "-vf", scale, *codec, "-c:a", "aac", "-b:a", "96k", str(small)], 900)
+        except subprocess.TimeoutExpired:
+            return path
+        if r.returncode == 0 and small.exists() and 0 < small.stat().st_size < path.stat().st_size:
+            return small
+    return path
+
+
+def brief_changes(path: Path, args) -> str:
+    """Exact times of flashes, measured here. One frame a second can miss them."""
+    if not (have("ffmpeg") and have("ffprobe")):
+        return ""
+    try:
+        info = probe(path)
+        start = args.start or 0.0
+        length = min(args.end or info["duration"], info["duration"]) - start
+        if not info["video"] or not 0 < length <= LONG:
+            return ""
+        rate, frames = small_frames(path, start, length, args.fast)
+        _, brief = find_changes(frames, rate)
+    except (Problem, KeyError, subprocess.SubprocessError, OSError):
+        return ""
+    if not brief:
+        return ""
+    times = "\n".join(f"{clock(start + a / rate)} to {clock(start + b / rate)}" for a, b in brief[:40])
+    return ("\n\n--- BRIEF CHANGES (measured on this computer; the picture changed, then went back) ---\n"
+            + times)
+
+
 def watch_with_gemini(args, kind: str, path: Path | None, length: float | None,
-                      key: str, tried: list[str]) -> str:
+                      key: str, tried: list[str], tmp: Path) -> str:
     began = time.time()
     uploaded = None
     if kind == "youtube":
         ref = {"uri": args.source}
     else:
+        original, path = path, shrink(path, tmp)
         mime = mimetypes.guess_type(path.name)[0] or "video/mp4"
         mime = {"video/quicktime": "video/mov", "video/x-msvideo": "video/avi"}.get(mime, mime)
         if path.stat().st_size <= INLINE_LIMIT:
@@ -361,13 +423,19 @@ def watch_with_gemini(args, kind: str, path: Path | None, length: float | None,
             ref, uploaded = upload(path, mime, key)
     models = [m.strip() for m in os.environ.get("MATINEE_MODELS", "").split(",")
               if m.strip()] or (FAST_MODELS if length and length > LONG else DEFAULT_MODELS)
+    # In testing, the local route saw more in short clips than the lighter model did, so a
+    # short file gets the better model or stays here.
+    short_file = kind == "file" and length and length <= SECTIONS
+    if short_file and not os.environ.get("MATINEE_MODELS"):
+        models = DEFAULT_MODELS[:1]
     prompt = SECTION_PROMPT if length and length > SECTIONS and not args.transcript else PROMPT
     if args.ask:
         prompt += "\n\nStart with a direct answer to this question, then the report: " + args.ask
-    timeout = 240 if not length or length > 300 else 120
+    timeout = 60 if short_file else 240 if not length or length > 300 else 120
     fast_tried: list[str] = []
     try:
-        with ThreadPoolExecutor(2) as pool:
+        with ThreadPoolExecutor(3) as pool:
+            flashes = pool.submit(brief_changes, original, args) if kind != "youtube" else None
             main = pool.submit(
                 try_models, models,
                 lambda m: video_part(ref, main_fps(length), args.start, args.end),
@@ -387,6 +455,8 @@ def watch_with_gemini(args, kind: str, path: Path | None, length: float | None,
                 except GeminiError as e:
                     extra = ("\n\n--- FAST PASS FAILED ---\nVery brief events may be missing "
                              f"({e.kind}: {str(e)[:160]}).")
+            if flashes:
+                extra += flashes.result()
     finally:
         if uploaded:
             delete_upload(uploaded, key)
@@ -514,7 +584,8 @@ def pick_frames(count: int, rate: float, changes: list[tuple[int, float]], fast:
     return sorted(set(picked) | {g for g in grid if all(abs(g - p) > near for p in picked)})
 
 
-def look_locally(path: Path, start: float, length: float, fast: bool, out: Path) -> list[str]:
+def small_frames(path: Path, start: float, length: float, fast: bool) -> tuple[float, list[bytes]]:
+    """Tiny copies of many frames, enough to notice when the picture changes."""
     if fast and length <= 180:
         rate = 24.0
     else:
@@ -527,6 +598,12 @@ def look_locally(path: Path, start: float, length: float, fast: bool, out: Path)
     frames = [r.stdout[i:i + size] for i in range(0, len(r.stdout) - size + 1, size)]
     if not frames:
         raise Problem("ffmpeg could not read any pictures from this video.")
+    return rate, frames
+
+
+def look_locally(path: Path, start: float, length: float, fast: bool, out: Path) -> list[str]:
+    window = ["-ss", f"{start:g}", "-t", f"{length:g}", "-i", str(path)]
+    rate, frames = small_frames(path, start, length, fast)
     changes, brief = find_changes(frames, rate)
     chosen = pick_frames(len(frames), rate, changes, fast)
     pick = "+".join(f"eq(n\\,{n})" for n in chosen)
@@ -758,7 +835,7 @@ def analyze(args) -> str:
                 stop = args.end if args.end is not None else length
                 length = stop - (args.start or 0) if stop is not None else None
             try:
-                return watch_with_gemini(args, kind, path, length, key, tried)
+                return watch_with_gemini(args, kind, path, length, key, tried, Path(tmp))
             except GeminiError as e:
                 if not tried:
                     tried.append(f"upload: {e.kind} ({str(e)[:160]})")
@@ -809,6 +886,8 @@ def check() -> int:
             line(False, "Gemini key", f"{e.kind}: {e}")
     else:
         line(False, "Gemini key", "not set up, so every video is handled locally")
+    line(True, "Video files", {"gemini": "sent to Gemini", "local": "kept on this computer"}.get(
+        files_choice() or "", "kept on this computer until you choose"))
     line(have("ffmpeg") and have("ffprobe"), "ffmpeg", "needed for private videos and fallbacks")
     line(have("yt-dlp"), "yt-dlp", "needed for links other than YouTube, and for YouTube fallbacks")
     line(have("whisper-cli"), "whisper-cli", "transcribes speech locally")
@@ -836,12 +915,19 @@ def main(argv=None) -> int:
     where.add_argument("--allow-upload", action="store_true",
                        help="the owner agreed that this private video may go to Google")
     where.add_argument("--local", action="store_true", help="never send anything to Gemini")
+    c = sub.add_parser("files", help="choose whether video files on this computer go to Gemini")
+    c.add_argument("choice", choices=["gemini", "local"])
     s = sub.add_parser("setup", help="open a page for adding a Gemini API key")
     s.add_argument("--terminal", action="store_true", help="ask for the key here instead of in a browser")
     sub.add_parser("check", help="show what is installed")
     args = p.parse_args(argv)
     if args.command == "setup":
         return setup(args.terminal)
+    if args.command == "files":
+        save_files_choice(args.choice)
+        print("Video files on this computer will be sent to Gemini." if args.choice == "gemini"
+              else "Video files on this computer will be handled here.")
+        return 0
     if args.command == "check":
         return check()
     try:

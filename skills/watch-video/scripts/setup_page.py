@@ -59,10 +59,13 @@ input { flex: 1 1 15rem; min-width: 0; font: inherit; padding: .65rem .8rem; col
   text-decoration: none; }
 .button.plain { color: var(--ink); background: transparent; border-color: var(--soft); }
 .button:disabled { opacity: .6; cursor: progress; }
+h1:focus { outline: none; }
 :focus-visible { outline: 3px solid var(--go); outline-offset: 2px; }
 #status { min-height: 1.6em; margin: .7rem 0 0; }
 #status.bad { color: var(--bad); }
 small { font-size: .9rem; display: block; }
+.choice { display: flex; gap: .6rem; align-items: baseline; font-size: 1rem; font-weight: 400; margin: 1rem 0 0; }
+.choice input { flex: none; }
 [hidden] { display: none; }
 </style>
 </head>
@@ -84,13 +87,15 @@ small { font-size: .9rem; display: block; }
 <input id="key" type="password" autocomplete="off" spellcheck="false" required>
 <button class="button" id="save">Save key</button>
 </div>
+<label class="choice"><input type="checkbox" id="files"FILES_TICKED>
+<span>Also send video files on this computer to Gemini. Leave this off if you work with private or client footage.</span></label>
 <p id="status" role="status"></p>
 </form>
 </li>
 </ol>
 <small class="soft">The key is checked with Google, then saved on this computer. With a free key, Google can use the
-videos you send to improve its products, and people may review them. Files on your computer are never sent
-to Google unless you say so.</small>
+videos you send to improve its products, and people may review them. Files on your computer are only sent
+to Google if you tick the box or say so in the chat.</small>
 </section>
 <section id="done" hidden>
 <h1 tabindex="-1" id="donetitle">Your key works</h1>
@@ -107,7 +112,8 @@ f.addEventListener("submit", async (e) => {
   say("Checking the key with Google\u2026");
   try {
     const r = await fetch(location.pathname, { method: "POST",
-      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key: key.value.trim() }) });
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key: key.value.trim(),
+        files: document.getElementById("files").checked }) });
     const d = await r.json();
     if (d.ok) {
       key.value = "";
@@ -182,7 +188,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return self.reply(404, "text/plain", "Not found")
         nonce = secrets.token_urlsafe(12)
-        self.reply(200, "text/html", PAGE.replace("NONCE", nonce).replace("KEY_PAGE", KEY_PAGE), nonce)
+        self.reply(200, "text/html", PAGE.replace("NONCE", nonce).replace("KEY_PAGE", KEY_PAGE)
+                   .replace("FILES_TICKED", " checked" if watch.files_choice() == "gemini" else ""), nonce)
 
     def do_POST(self):
         if not self.allowed() or self.headers.get("Origin") != self.server.origin:
@@ -191,12 +198,15 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length") or 0)
             if not 0 < size <= 4096:
                 raise ValueError
-            key = json.loads(self.rfile.read(size))["key"]
-            if not isinstance(key, str):
+            sent = json.loads(self.rfile.read(size))
+            key, files = sent["key"], sent.get("files")
+            if not isinstance(key, str) or not isinstance(files, (bool, type(None))):
                 raise ValueError
         except (ValueError, KeyError, TypeError):
             return self.reply(400, "application/json", '{"ok": false, "message": "Paste the key and try again."}')
         ok, message = try_key(key.strip())
+        if ok and files is not None:
+            watch.save_files_choice("gemini" if files else "local")
         # Where the key was saved is for the terminal; the page only needs to know it worked.
         self.reply(200, "application/json", json.dumps({"ok": ok, "message": "" if ok else message}))
         if ok:
@@ -219,6 +229,8 @@ def open_page(wait: float = WAIT_SECONDS) -> int:
     server.server_close()
     if done:
         print(f"The key works. Saved in {server.saved_in}.")
+        print("Video files on this computer: "
+              + ("sent to Gemini." if watch.files_choice() == "gemini" else "kept on this computer."))
         return 0
     print("No key was saved. Run setup again when you are ready.")
     return 1
