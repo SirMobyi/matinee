@@ -1,6 +1,6 @@
 {
   "name": "matinee",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Lets Claude watch videos. Public videos go to Gemini, which sees and hears them; private videos are not sent to Google.",
   "author": {
     "name": "SirMobyi",

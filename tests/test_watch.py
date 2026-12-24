@@ -146,6 +146,11 @@ class Routing(unittest.TestCase):
         self.ask.return_value = ("Security 45:44, a 16:9 picture, 00:14.8", 5)
         self.assertNotIn("WARNING", watch.analyze(options(YT)))
 
+    def test_clocks_shown_on_screen_are_not_flagged(self):
+        for shown in ("* `0:00 / 0:35`", "player at 0:00 / 0:35", 'reads "Ends at 0:35 sharp"'):
+            self.assertEqual(watch.impossible_times(shown, 20.0), [], shown)
+        self.assertEqual(watch.impossible_times("**0:35** and `0:41`", 20.0), ["0:35", "0:41"])
+
     def test_long_links_do_not_fall_back_to_this_computer(self):
         self.length.return_value = 3600.0
         self.ask.side_effect = watch.GeminiError("quota", "429")
