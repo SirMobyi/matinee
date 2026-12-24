@@ -1,0 +1,16 @@
+{
+  "name": "matinee",
+  "metadata": {
+    "description": "Matinee, a plugin that lets Claude watch videos"
+  },
+  "owner": {
+    "name": "SirMobyi"
+  },
+  "plugins": [
+    {
+      "name": "matinee",
+      "source": "./",
+      "description": "Lets Claude watch videos. Public videos go to Gemini, which sees and hears them; private videos are not sent to Google."
+    }
+  ]
+}

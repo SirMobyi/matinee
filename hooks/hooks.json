@@ -1,0 +1,17 @@
+{
+  "description": "Opens the Gemini key setup page once, in the first session after installing",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/watch-video/scripts/setup_page.py\" first-run",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
